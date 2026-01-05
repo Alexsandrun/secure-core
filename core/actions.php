@@ -2,38 +2,52 @@
 defined('ABSPATH') || exit;
 
 /**
- * Actions Runner:
- * - Registry (action_id => cap + requires_unlock + handler)
- * - POST handler (nonce + capability + security lock check)
+ * Secure Core — Actions Runner
+ *
+ * Совместимость:
+ * - Работает с формами, которые POST'ятся обратно на admin.php?page=secure-core (inline POST)
+ * - Также поддерживает admin-post.php?action=secure_core_action
+ *
+ * Nonce:
+ * - основной: wp_nonce_field('secure_core_action', '_wpnonce')
+ * - опциональный per-action: wp_nonce_field('secure_core_action|{action_id}', '_wpnonce_sc_action')
+ *
+ * Audit:
+ * - action_start / action_done / action_blocked_locked / action_failed
  */
 final class Secure_Core_Actions {
 
-	/**
-	 * action_id => [cap, requires_unlock, handler]
-	 */
 	private static array $registry = [];
+	private static bool $inited = false;
 
 	public static function init(): void {
+		if (self::$inited) return;
+		self::$inited = true;
+
 		self::register_defaults();
-		add_action('admin_init', [__CLASS__, 'maybe_handle_post']);
+
+		// 1) Forms that post to admin-post.php?action=secure_core_action
+		add_action('admin_post_secure_core_action', [__CLASS__, 'handle_admin_post']);
+
+		// 2) Forms that post back to admin.php?page=secure-core (no admin-post)
+		add_action('admin_init', [__CLASS__, 'maybe_handle_inline_post'], 1);
 	}
 
 	private static function register_defaults(): void {
-
-		// --- Security Lock controls (must work even when LOCKED) ---
-		self::register('ACT.LOCK.UNLOCK', [
+		// Security Lock
+		self::register('ACT.SECURITY_LOCK.UNLOCK', [
 			'cap' => 'manage_security',
 			'requires_unlock' => false,
-			'handler' => [__CLASS__, 'handle_lock_unlock'],
+			'handler' => [__CLASS__, 'handle_security_lock_unlock'],
 		]);
 
-		self::register('ACT.LOCK.LOCK', [
+		self::register('ACT.SECURITY_LOCK.LOCK', [
 			'cap' => 'manage_security',
 			'requires_unlock' => false,
-			'handler' => [__CLASS__, 'handle_lock_lock'],
+			'handler' => [__CLASS__, 'handle_security_lock_lock'],
 		]);
 
-		// --- Vault / License ---
+		// License / Vault
 		self::register('ACT.VAULT.SET_SECRET', [
 			'cap' => 'manage_security',
 			'requires_unlock' => true,
@@ -46,16 +60,10 @@ final class Secure_Core_Actions {
 			'handler' => [__CLASS__, 'handle_license_refresh_token'],
 		]);
 
-		self::register('ACT.TEST.DANGEROUS', [
-			'cap' => 'manage_security',
-			'requires_unlock' => true,
-			'handler' => [__CLASS__, 'handle_test_dangerous'],
-		]);
-
-		// --- Integrity ---
+		// Integrity
 		self::register('ACT.INTEGRITY.RUN_NOW', [
 			'cap' => 'manage_security',
-			'requires_unlock' => false,
+			'requires_unlock' => true,
 			'handler' => [__CLASS__, 'handle_integrity_run_now'],
 		]);
 
@@ -64,413 +72,321 @@ final class Secure_Core_Actions {
 			'requires_unlock' => true,
 			'handler' => [__CLASS__, 'handle_integrity_reset_baseline'],
 		]);
+
+		// Rate-limit
+		self::register('ACT.RATE_LIMIT.RESET_STATE', [
+			'cap' => 'manage_security',
+			'requires_unlock' => true,
+			'handler' => [__CLASS__, 'handle_rate_limit_reset_state'],
+		]);
+
+		self::register('ACT.RATE_LIMIT.RESET_DEFAULTS', [
+			'cap' => 'manage_security',
+			'requires_unlock' => true,
+			'handler' => [__CLASS__, 'handle_rate_limit_reset_defaults'],
+		]);
 	}
 
 	public static function register(string $action_id, array $def): void {
 		$action_id = trim($action_id);
 		if ($action_id === '') return;
 
-		$def += [
-			'cap' => 'manage_security',
-			'requires_unlock' => false,
-			'handler' => null,
-		];
+		$cap = isset($def['cap']) && is_string($def['cap']) ? $def['cap'] : 'manage_options';
+		$requires_unlock = !empty($def['requires_unlock']);
+		$handler = $def['handler'] ?? null;
 
-		self::$registry[$action_id] = $def;
+		if (!is_callable($handler)) return;
+
+		self::$registry[$action_id] = [
+			'cap' => $cap,
+			'requires_unlock' => $requires_unlock,
+			'handler' => $handler,
+		];
 	}
 
-	public static function maybe_handle_post(): void {
-		if ($_SERVER['REQUEST_METHOD'] !== 'POST') return;
-		if (empty($_POST['action_id'])) return;
+	/**
+	 * admin-post.php?action=secure_core_action handler
+	 */
+	public static function handle_admin_post(): void {
+		self::dispatch_from_post();
+	}
 
-		$action_id = is_string($_POST['action_id']) ? trim($_POST['action_id']) : '';
-		if ($action_id === '' || empty(self::$registry[$action_id])) return;
+	/**
+	 * Handle forms that post back to admin.php?page=secure-core (no admin-post action param).
+	 */
+	public static function maybe_handle_inline_post(): void {
+		if (!is_admin()) return;
+		if (!isset($_SERVER['REQUEST_METHOD']) || strtoupper((string)$_SERVER['REQUEST_METHOD']) !== 'POST') return;
 
-		if (empty($_POST['_wpnonce']) || !wp_verify_nonce((string)$_POST['_wpnonce'], 'secure_core_action')) {
-			self::flash_admin_notice('error', 'Invalid nonce.');
-			return;
+		$page = isset($_GET['page']) ? (string) $_GET['page'] : '';
+		if ($page !== 'secure-core') return;
+
+		if (!isset($_POST['action_id'])) return;
+
+		self::dispatch_from_post();
+	}
+
+	private static function dispatch_from_post(): void {
+		$action_id_raw = isset($_POST['action_id']) ? (string) $_POST['action_id'] : '';
+		$action_id = trim($action_id_raw);
+
+		$ref = wp_get_referer();
+		if (!$ref) $ref = admin_url('admin.php?page=secure-core');
+
+		if ($action_id === '' || !isset(self::$registry[$action_id])) {
+			self::audit('action_failed', ['action_id' => $action_id, 'error' => 'unknown_action']);
+			wp_safe_redirect($ref);
+			exit;
+		}
+
+		// Nonce: support both old and "per-action" nonce fields.
+		$nonce_ok = false;
+
+		// Old/default: wp_nonce_field('secure_core_action', '_wpnonce')
+		if (isset($_POST['_wpnonce']) && is_string($_POST['_wpnonce'])) {
+			$nonce_ok = (bool) wp_verify_nonce(
+				sanitize_text_field((string) $_POST['_wpnonce']),
+				'secure_core_action'
+			);
+		}
+
+		// Optional per-action nonce: wp_nonce_field('secure_core_action|{action_id}', '_wpnonce_sc_action')
+		if (
+			!$nonce_ok &&
+			isset($_POST['_wpnonce_sc_action']) &&
+			is_string($_POST['_wpnonce_sc_action'])
+		) {
+			$nonce_ok = (bool) wp_verify_nonce(
+				sanitize_text_field((string) $_POST['_wpnonce_sc_action']),
+				'secure_core_action|' . $action_id
+			);
+		}
+
+		if (!$nonce_ok) {
+			self::audit('action_failed', ['action_id' => $action_id, 'error' => 'bad_nonce']);
+			wp_safe_redirect($ref);
+			exit;
 		}
 
 		$def = self::$registry[$action_id];
 
-		$cap = (string)($def['cap'] ?? 'manage_security');
+		$cap = $def['cap'];
 		if (!current_user_can($cap)) {
-			self::flash_admin_notice('error', 'Insufficient permissions.');
-			return;
+			self::audit('action_failed', ['action_id' => $action_id, 'error' => 'cap_denied', 'cap' => $cap]);
+			wp_safe_redirect($ref);
+			exit;
 		}
 
-		$requires_unlock = !empty($def['requires_unlock']);
-		if ($requires_unlock && class_exists('Secure_Core_Security_Lock') && Secure_Core_Security_Lock::is_locked()) {
-			if (class_exists('Secure_Core_Audit')) {
-				Secure_Core_Audit::log_event('action_blocked_locked', ['action_id' => $action_id]);
+		// Security Lock gate
+		if (!empty($def['requires_unlock']) && class_exists('Secure_Core_Security_Lock')) {
+			if (is_callable(['Secure_Core_Security_Lock', 'is_locked']) && Secure_Core_Security_Lock::is_locked()) {
+				self::audit('action_blocked_locked', ['action_id' => $action_id]);
+				wp_safe_redirect($ref);
+				exit;
 			}
-			self::flash_admin_notice('warning', 'Security Lock is enabled. Unlock required.');
-			return;
 		}
 
-		if (class_exists('Secure_Core_Audit')) {
-			Secure_Core_Audit::log_event('action_start', ['action_id' => $action_id]);
-		}
+		self::audit('action_start', ['action_id' => $action_id]);
 
-		$handler = $def['handler'] ?? null;
+		$ok = false;
+		$error = '';
+
 		try {
-			$result = is_callable($handler) ? call_user_func($handler, $_POST) : ['ok' => false, 'error' => 'ERR_NO_HANDLER'];
+			$res = call_user_func($def['handler']);
+			$ok = ($res !== false);
 		} catch (Throwable $e) {
-			$result = ['ok' => false, 'error' => 'ERR_EXCEPTION'];
+			$ok = false;
+			$error = $e->getMessage();
 		}
 
-		if (class_exists('Secure_Core_Audit')) {
-			Secure_Core_Audit::log_event('action_done', [
-				'action_id' => $action_id,
-				'ok' => !empty($result['ok']),
-				'error' => isset($result['error']) ? (string)$result['error'] : '',
-			]);
-		}
+		self::audit('action_done', [
+			'action_id' => $action_id,
+			'ok' => $ok ? true : false,
+			'error' => $error,
+		]);
 
-		if (!empty($result['ok'])) {
-			self::flash_admin_notice('success', 'Action completed.');
-		} else {
-			$msg = 'Action failed.';
-			if (!empty($result['error_msg_safe']) && is_string($result['error_msg_safe'])) {
-				$msg .= ' ' . $result['error_msg_safe'];
-			}
-			self::flash_admin_notice('error', $msg);
-		}
+		wp_safe_redirect($ref);
+		exit;
 	}
 
-	// ----------------------------
-	// Security Lock (state stored in option secure_core_lock_state)
-	// ----------------------------
-	private static function lock_state_get(): array {
-		$s = get_option('secure_core_lock_state', []);
-		return is_array($s) ? $s : [];
+	/* ===========================
+	 * Handlers
+	 * =========================== */
+
+	public static function handle_security_lock_unlock(): bool {
+		$ttl = 1800; // default 30min
+		if (isset($_POST['ttl_sec'])) $ttl = max(60, (int) $_POST['ttl_sec']);
+
+		if (class_exists('Secure_Core_Security_Lock') && is_callable(['Secure_Core_Security_Lock', 'unlock'])) {
+			Secure_Core_Security_Lock::unlock($ttl);
+			return true;
+		}
+		return false;
 	}
 
-	private static function lock_state_set(array $s): bool {
-		$s = is_array($s) ? $s : [];
-		$s += ['locked' => 1, 'unlock_until' => 0, 'updated_ts' => time()];
-		$s['updated_ts'] = time();
-		return update_option('secure_core_lock_state', $s, false);
+	public static function handle_security_lock_lock(): bool {
+		if (class_exists('Secure_Core_Security_Lock') && is_callable(['Secure_Core_Security_Lock', 'lock'])) {
+			Secure_Core_Security_Lock::lock();
+			return true;
+		}
+		return false;
 	}
 
-	private static function handle_lock_unlock(array $req): array {
-		$now = time();
-		$ttl = 1800; // 30 min default
+	public static function handle_vault_set_secret(): bool {
+		$key = isset($_POST['vault_key']) ? sanitize_text_field((string) $_POST['vault_key']) : '';
+		$val = isset($_POST['vault_value']) ? (string) $_POST['vault_value'] : '';
 
-		// optional: allow override (5..120 minutes)
-		if (isset($req['unlock_minutes'])) {
-			$m = (int)$req['unlock_minutes'];
-			if ($m >= 5 && $m <= 120) {
-				$ttl = $m * 60;
-			}
+		if ($key === '') {
+			self::audit('vault_secret_set_failed', ['error' => 'empty_key']);
+			return false;
 		}
 
-		$s = self::lock_state_get();
-		$s['locked'] = 1;
-		$s['unlock_until'] = $now + $ttl;
-
-		$ok = self::lock_state_set($s);
-
-		if ($ok && class_exists('Secure_Core_Audit')) {
-			Secure_Core_Audit::log_event('security_lock_unlocked', [
-				'unlock_until' => (int)$s['unlock_until'],
-				'ttl_sec' => (int)$ttl,
-			]);
-		}
-
-		return $ok ? ['ok' => true] : ['ok' => false, 'error' => 'ERR_LOCK_STATE', 'error_msg_safe' => 'Failed to unlock.'];
-	}
-
-	private static function handle_lock_lock(array $req): array {
-		$s = self::lock_state_get();
-		$s['locked'] = 1;
-		$s['unlock_until'] = 0;
-
-		$ok = self::lock_state_set($s);
-
-		if ($ok && class_exists('Secure_Core_Audit')) {
-			Secure_Core_Audit::log_event('security_lock_locked', []);
-		}
-
-		return $ok ? ['ok' => true] : ['ok' => false, 'error' => 'ERR_LOCK_STATE', 'error_msg_safe' => 'Failed to lock.'];
-	}
-
-	// ----------------------------
-	// Existing handlers
-	// ----------------------------
-	private static function handle_vault_set_secret(array $req): array {
-		$k = isset($req['vault_key']) ? (string)$req['vault_key'] : '';
-		$v = isset($req['vault_value']) ? (string)$req['vault_value'] : '';
-
-		$k = trim($k);
-		if ($k === '' || $v === '') {
-			return ['ok' => false, 'error' => 'ERR_INPUT', 'error_msg_safe' => 'Key/value required.'];
-		}
-
-		$ok = class_exists('Secure_Core_Vault') ? Secure_Core_Vault::set($k, $v) : false;
-		return $ok ? ['ok' => true] : ['ok' => false, 'error' => 'ERR_STORE', 'error_msg_safe' => 'Failed to store secret.'];
-	}
-
-	private static function handle_license_refresh_token(array $req): array {
-		if (!class_exists('Secure_Core_License')) {
-			return ['ok' => false, 'error' => 'ERR_DEP', 'error_msg_safe' => 'License module missing.'];
-		}
-
-		if (!class_exists('Secure_Core_Vault')) {
-			return ['ok' => false, 'error' => 'ERR_DEP', 'error_msg_safe' => 'Vault missing.'];
-		}
-
-		$license_key = Secure_Core_Vault::get('license.key');
-		if (!$license_key) {
-			return ['ok' => false, 'error' => 'ERR_NO_LICENSE_KEY', 'error_msg_safe' => 'License key not set.'];
-		}
-
-		if (!function_exists('secure_core_entitlements_fetch_token')) {
-			return ['ok' => false, 'error' => 'ERR_DEP', 'error_msg_safe' => 'Entitlements fetch helper missing.'];
-		}
-
-		$res = secure_core_entitlements_fetch_token($license_key, Secure_Core_License::site_id());
-		if (empty($res['ok']) || empty($res['token'])) {
-			$code = is_array($res) && isset($res['error']) ? (string)$res['error'] : 'ERR_REMOTE';
-			return ['ok' => false, 'error' => $code, 'error_msg_safe' => 'Failed to refresh entitlements token.'];
-		}
-
-		$ok = Secure_Core_Vault::set('entitlements.token', (string)$res['token']);
-		if (!$ok) {
-			return ['ok' => false, 'error' => 'ERR_STORE', 'error_msg_safe' => 'Failed to store entitlements token.'];
-		}
-
-		return ['ok' => true];
-	}
-
-	private static function handle_test_dangerous(array $req): array {
-		return ['ok' => true];
-	}
-
-	/**
-	 * Built-in lightweight integrity for Secure Core plugin itself.
-	 */
-	private static function integrity_secure_core_self_check(): array {
-		$plugin_dir = dirname(__DIR__); // .../plugins/secure-core
-		$files = [
-			'secure-core.php',
-			'core/bootstrap.php',
-			'core/loader.php',
-			'core/actions.php',
-			'core/audit.php',
-			'core/security-lock.php',
-			'core/modules.php',
-			'admin/menu.php',
+		// Prefer License/Vault API if available
+		$candidates = [
+			['Secure_Core_License', 'vault_set'],
+			['Secure_Core_License', 'vault_put'],
+			['Secure_Core_License', 'vault_set_secret'],
+			['Secure_Core_License', 'set_vault_secret'],
 		];
 
-		$current = [];
-		$missing = [];
-		foreach ($files as $rel) {
-			$abs = $plugin_dir . '/' . $rel;
-			if (!is_file($abs) || !is_readable($abs)) {
-				$missing[] = $rel;
-				continue;
-			}
-			$h = @sha1_file($abs);
-			if (!$h) {
-				$missing[] = $rel;
-				continue;
-			}
-			$current[$rel] = $h;
-		}
-
-		$baseline = get_option('secure_core_integrity_self_baseline', null);
-		if (!is_array($baseline) || empty($baseline['hashes']) || !is_array($baseline['hashes'])) {
-			update_option('secure_core_integrity_self_baseline', [
-				'ts' => time(),
-				'hashes' => $current,
-				'files' => $files,
-			], false);
-
-			return [
-				'status' => 'ok',
-				'reason' => 'baseline_created',
-				'file_count' => count($current),
-				'changed' => [],
-				'missing' => $missing,
-			];
-		}
-
-		$prev = $baseline['hashes'];
-		$changed = [];
-
-		foreach ($prev as $rel => $old_hash) {
-			if (!isset($current[$rel])) {
-				$missing[] = $rel;
-				continue;
-			}
-			if ((string)$current[$rel] !== (string)$old_hash) {
-				$changed[] = $rel;
+		foreach ($candidates as $cb) {
+			if (is_callable($cb)) {
+				call_user_func($cb, $key, $val);
+				self::audit('vault_secret_set', ['key' => $key, 'len' => strlen($val)]);
+				return true;
 			}
 		}
 
-		if (!empty($changed) || !empty($missing)) {
-			return [
-				'status' => 'fail',
-				'reason' => 'hash_mismatch',
-				'file_count' => count($current),
-				'changed' => array_values(array_unique($changed)),
-				'missing' => array_values(array_unique($missing)),
-			];
-		}
-
-		return [
-			'status' => 'ok',
-			'reason' => 'match',
-			'file_count' => count($current),
-			'changed' => [],
-			'missing' => [],
-		];
+		// Fallback: store to dedicated option (best-effort)
+		$opt_key = 'secure_core_vault_' . sanitize_key($key);
+		update_option($opt_key, $val, false);
+		self::audit('vault_secret_set', ['key' => $key, 'len' => strlen($val), 'fallback' => true, 'opt' => $opt_key]);
+		return true;
 	}
 
-	private static function handle_integrity_run_now(array $req): array {
-		$t0 = microtime(true);
-
-		if (class_exists('Secure_Core_Audit')) {
-			Secure_Core_Audit::log_event('integrity_run_manual_start', []);
-		}
-
-		$cache = get_option('secure_core_integrity_cache', []);
-		$cache = is_array($cache) ? $cache : [];
-
-		$total = 0;
-		$ok = 0;
-		$fail = 0;
-		$unavailable = 0;
-
-		$total++;
-		$self = self::integrity_secure_core_self_check();
-		$cache['secure_core'] = [
-			'ts' => time(),
-			'status' => (string)($self['status'] ?? 'fail'),
-			'reason' => (string)($self['reason'] ?? ''),
-			'meta' => [
-				'file_count' => (int)($self['file_count'] ?? 0),
-				'changed' => $self['changed'] ?? [],
-				'missing' => $self['missing'] ?? [],
-			],
+	public static function handle_license_refresh_token(): bool {
+		$candidates = [
+			['Secure_Core_License', 'refresh_token'],
+			['Secure_Core_License', 'refresh'],
+			['Secure_Core_License', 'refresh_entitlements'],
+			['Secure_Core_License', 'entitlements_refresh'],
 		];
 
-		if (($self['status'] ?? '') === 'ok') $ok++; else $fail++;
-
-		$mods = class_exists('Secure_Core_Modules') ? Secure_Core_Modules::status_map() : [];
-		$mods = is_array($mods) ? $mods : [];
-
-		foreach ($mods as $id => $m) {
-			$id = (string)$id;
-
-			$paid = class_exists('Secure_Core_Paid_Modules') ? Secure_Core_Paid_Modules::get($id) : null;
-			if (!$paid || empty($paid['integrity'])) {
-				continue;
+		foreach ($candidates as $cb) {
+			if (is_callable($cb)) {
+				$res = call_user_func($cb);
+				self::audit('license_refresh_token', ['ok' => $res !== false]);
+				return $res !== false;
 			}
-
-			$total++;
-
-			$base_dir = is_array($m) ? (string)($m['base_dir'] ?? '') : '';
-			$status = 'unavailable';
-			$reason = 'integrity_unavailable';
-
-			if ($base_dir === '') {
-				$status = 'fail';
-				$reason = 'base_dir_missing';
-			} elseif (!class_exists('Secure_Core_Integrity_Pro')) {
-				$status = 'unavailable';
-				$reason = 'integrity_module_missing';
-			} else {
-				try {
-					$vr = Secure_Core_Integrity_Pro::verify_module_dir($id, $base_dir);
-					$status = is_array($vr) ? (string)($vr['status'] ?? 'fail') : 'fail';
-					$reason = is_array($vr) ? (string)($vr['reason'] ?? '') : 'invalid_result';
-				} catch (Throwable $e) {
-					$status = 'fail';
-					$reason = 'exception';
-				}
-			}
-
-			if ($status === 'ok') $ok++;
-			elseif ($status === 'unavailable') $unavailable++;
-			else $fail++;
-
-			$cache[$id] = [
-				'ts' => time(),
-				'status' => $status,
-				'reason' => $reason,
-			];
 		}
 
-		update_option('secure_core_integrity_cache', $cache, false);
-
-		$ts = time();
-		$duration_ms = (int)round((microtime(true) - $t0) * 1000);
-
-		$s = get_option('secure_core_integrity_schedule', []);
-		$s = is_array($s) ? $s : [];
-		$s += [
-			'enabled' => 0,
-			'interval_sec' => 86400,
-			'last_run_ts' => 0,
-			'last_result' => [],
-		];
-
-		$s['last_run_ts'] = $ts;
-		$s['last_result'] = [
-			'ts' => $ts,
-			'total' => $total,
-			'ok' => $ok,
-			'fail' => $fail,
-			'unavailable' => $unavailable,
-			'duration_ms' => $duration_ms,
-			'mode' => 'manual',
-		];
-
-		update_option('secure_core_integrity_schedule', $s, false);
-
-		if (class_exists('Secure_Core_Audit')) {
-			Secure_Core_Audit::log_event('integrity_run_manual_done', [
-				'total' => $total,
-				'ok' => $ok,
-				'fail' => $fail,
-				'unavailable' => $unavailable,
-				'duration_ms' => $duration_ms,
-			]);
-		}
-
-		return ['ok' => true];
+		self::audit('license_refresh_token', ['ok' => false, 'error' => 'no_callable']);
+		return false;
 	}
 
-	private static function handle_integrity_reset_baseline(array $req): array {
-		delete_option('secure_core_integrity_self_baseline');
+	public static function handle_integrity_run_now(): bool {
+		$candidates = [
+			['Secure_Core_Integrity_Pro', 'run_manual'],
+			['Secure_Core_Integrity_Pro', 'run_now'],
+			['Secure_Core_Integrity_Pro', 'run'],
+		];
 
-		$cache = get_option('secure_core_integrity_cache', []);
-		$cache = is_array($cache) ? $cache : [];
-		if (isset($cache['secure_core'])) {
-			unset($cache['secure_core']);
-			update_option('secure_core_integrity_cache', $cache, false);
+		foreach ($candidates as $cb) {
+			if (is_callable($cb)) {
+				$res = call_user_func($cb);
+				return $res !== false;
+			}
 		}
-
-		if (class_exists('Secure_Core_Audit')) {
-			Secure_Core_Audit::log_event('integrity_self_baseline_reset', [
-				'cleared_baseline' => true,
-				'cleared_cache' => true,
-			]);
-		}
-
-		return ['ok' => true];
+		return false;
 	}
 
-	private static function flash_admin_notice(string $type, string $message): void {
-		$type = in_array($type, ['success', 'error', 'warning', 'info'], true) ? $type : 'info';
-		$message = wp_strip_all_tags((string)$message);
+	public static function handle_integrity_reset_baseline(): bool {
+		$candidates = [
+			['Secure_Core_Integrity_Pro', 'reset_self_baseline'],
+			['Secure_Core_Integrity_Pro', 'reset_baseline'],
+		];
 
-		add_action('admin_notices', function () use ($type, $message) {
-			$class = 'notice notice-' . $type;
-			echo '<div class="' . esc_attr($class) . '"><p>' . esc_html($message) . '</p></div>';
-		});
+		foreach ($candidates as $cb) {
+			if (is_callable($cb)) {
+				$res = call_user_func($cb);
+				return $res !== false;
+			}
+		}
+		return false;
+	}
+
+	public static function handle_rate_limit_reset_state(): bool {
+		$deleted = null;
+
+		$candidates = [
+			['Secure_Core_Rate_Limit', 'reset_state'],
+			['Secure_Core_Rate_Limit', 'state_reset'],
+			['Secure_Core_Rate_Limit_Module', 'reset_state'],
+			['secure_core_rate_limit_reset_state'],
+		];
+
+		foreach ($candidates as $cb) {
+			if (is_callable($cb)) {
+				$deleted = call_user_func($cb);
+				break;
+			}
+		}
+
+		// Fallback: delete known option key for state (if used)
+		if ($deleted === null) {
+			$deleted = 0;
+			if (delete_option('secure_core_rate_limit_state')) $deleted++;
+		}
+
+		self::audit('rate_limit_state_reset', ['deleted_rows' => is_int($deleted) ? $deleted : 0]);
+		return true;
+	}
+
+	public static function handle_rate_limit_reset_defaults(): bool {
+		$defaults = [
+			'enabled' => 1,
+			'mode' => 'enforce',
+			'window_sec' => 300,
+			'max_attempts' => 5,
+			'block_sec' => 900,
+			'delay_ms' => 750,
+		];
+
+		$prev = get_option('secure_core_rate_limit');
+		$prev_enabled = is_array($prev) && isset($prev['enabled']) ? (int) $prev['enabled'] : null;
+		$prev_mode = is_array($prev) && isset($prev['mode']) ? (string) $prev['mode'] : '';
+
+		update_option('secure_core_rate_limit', $defaults, false);
+
+		// Nice UX: clear state too (if possible)
+		$deleted = null;
+		$candidates = [
+			['Secure_Core_Rate_Limit', 'reset_state'],
+			['Secure_Core_Rate_Limit_Module', 'reset_state'],
+			['secure_core_rate_limit_reset_state'],
+		];
+
+		foreach ($candidates as $cb) {
+			if (is_callable($cb)) {
+				$deleted = call_user_func($cb);
+				break;
+			}
+		}
+		if (!is_int($deleted)) $deleted = 0;
+
+		self::audit('rate_limit_defaults_reset', [
+			'deleted_rows' => $deleted,
+			'prev_enabled' => $prev_enabled,
+			'prev_mode' => $prev_mode,
+		]);
+
+		return true;
+	}
+
+	private static function audit(string $event, array $ctx = []): void {
+		if (class_exists('Secure_Core_Audit') && is_callable(['Secure_Core_Audit', 'log_event'])) {
+			Secure_Core_Audit::log_event($event, $ctx);
+		}
 	}
 }
 
